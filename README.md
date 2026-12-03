@@ -157,7 +157,7 @@ transitions (which is all restriction evaluation uses) are correct either way.
 
 ## Automated Builds
 
-GitHub Actions generates routing tiles for all 24 regions monthly on the 1st ([workflow](.github/workflows/action.yml)). Each region runs in parallel on a self-hosted runner using the official Valhalla Docker image. Results are published as immutable timestamped GitHub releases. The Austrian city extracts are prepared once per run from the ~810 MB country PBF (about 1 GB peak disk), with a 3 GB free-space check; the source and extracts are deleted from the runner after upload. Each regional job removes its input PBF and output archives after uploading the artifact.
+GitHub Actions generates routing tiles for all 24 regions monthly on the 3rd ([workflow](.github/workflows/action.yml)). Regions run in parallel on the dedicated `librescoot-maps` self-hosted runners using the official Valhalla Docker image. Results are published as immutable timestamped GitHub releases. The Austrian city extracts are prepared once per run from the ~810 MB country PBF (about 1 GB peak disk), with a 3 GB free-space check; the source and extracts are deleted from the runner after upload. Each regional job removes its input PBF and output archives after uploading the artifact.
 
 PBF downloads require `curl` and GNU `date`. They log errors and retry up to three times. If a Geofabrik `latest` URL fails, the downloader tries the previous UTC day's dated extract without falling back to older data. Downloads are staged in temporary files and renamed only after a successful, nonempty response.
 

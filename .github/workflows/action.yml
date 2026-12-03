@@ -5,7 +5,7 @@ permissions:
 
 on:
   schedule:
-    - cron: '30 0 1 * *'  # Monthly on the 1st at 00:30 UTC
+    - cron: '17 2 3 * *'  # Monthly on the 3rd at 02:17 UTC, a day apart from osm-tiles
   workflow_dispatch:
     inputs:
       regions:
@@ -53,7 +53,7 @@ jobs:
   prepare_austria:
     needs: select_regions
     if: needs.select_regions.outputs.needs_austria == 'true'
-    runs-on: self-hosted
+    runs-on: [self-hosted, librescoot-maps]
     steps:
       # The repo workspace is shared with the container-based generate_tiles job,
       # which checks out as root and leaves root-owned files behind. Fetch the
@@ -110,7 +110,7 @@ jobs:
   prepare_switzerland:
     needs: select_regions
     if: needs.select_regions.outputs.needs_switzerland == 'true'
-    runs-on: self-hosted
+    runs-on: [self-hosted, librescoot-maps]
     steps:
       - name: Fetch PBF downloader
         run: |
@@ -152,7 +152,7 @@ jobs:
       always() && needs.select_regions.result == 'success' &&
       (needs.prepare_austria.result == 'success' || (needs.prepare_austria.result == 'skipped' && needs.select_regions.outputs.needs_austria == 'false')) &&
       (needs.prepare_switzerland.result == 'success' || (needs.prepare_switzerland.result == 'skipped' && needs.select_regions.outputs.needs_switzerland == 'false'))
-    runs-on: self-hosted
+    runs-on: [self-hosted, librescoot-maps]
     container:
         image: ghcr.io/valhalla/valhalla:3.6.3
         options: --privileged --cgroupns host --user root
