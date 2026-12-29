@@ -13,6 +13,11 @@ on:
         required: true
         type: string
         default: all
+      publish_common:
+        description: "Publish a qualified common graph (all regions on main only). Otherwise just upload artifacts."
+        required: true
+        type: boolean
+        default: false
 
 jobs:
   select_regions:
@@ -28,6 +33,7 @@ jobs:
         id: choose
         env:
           REGION_SET: ${{ inputs.regions || 'all' }}
+          PUBLISH_COMMON: ${{ inputs.publish_common }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
@@ -36,6 +42,8 @@ jobs:
           with open('.github/regions.json') as f:
               regions = json.load(f)
           selection = os.environ['REGION_SET'].strip()
+          if os.environ['PUBLISH_COMMON'] == 'true' and (selection != 'all' or os.environ['GITHUB_REF'] != 'refs/heads/main'):
+              raise SystemExit('Only a complete common graph on main can be published')
           if selection != 'all':
               names = [name.strip() for name in selection.split(',')]
               available = {region['name']: region for region in regions}
@@ -146,10 +154,11 @@ jobs:
         if: always()
         run: rm -rf "${{ runner.temp }}/valhalla-switzerland-${{ github.run_id }}-${{ github.run_attempt }}"
 
+  # Keep the monthly release on the existing pipeline until full qualification.
   generate_tiles:
     needs: [select_regions, prepare_austria, prepare_switzerland]
     if: >-
-      always() && needs.select_regions.result == 'success' &&
+      always() && github.event_name == 'schedule' && needs.select_regions.result == 'success' &&
       (needs.prepare_austria.result == 'success' || (needs.prepare_austria.result == 'skipped' && needs.select_regions.outputs.needs_austria == 'false')) &&
       (needs.prepare_switzerland.result == 'success' || (needs.prepare_switzerland.result == 'skipped' && needs.select_regions.outputs.needs_switzerland == 'false'))
     runs-on: [self-hosted, librescoot-maps]
@@ -315,28 +324,139 @@ jobs:
           /data/valhalla/valhalla_tiles_${{ matrix.region.name }}.tar
         rm -rf austrian-city-pbfs swiss-canton-pbf
 
-  release:
-    needs: [select_regions, generate_tiles]
-    runs-on: ubuntu-24.04
-    if: always() && github.ref == 'refs/heads/main' && needs.generate_tiles.result == 'success'
+  generate_common:
+    needs: [select_regions, prepare_austria, prepare_switzerland]
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' && needs.select_regions.result == 'success' &&
+      (needs.prepare_austria.result == 'success' || needs.select_regions.outputs.needs_austria == 'false') &&
+      (needs.prepare_switzerland.result == 'success' || needs.select_regions.outputs.needs_switzerland == 'false')
+    concurrency: valhalla-common-graph
+    runs-on: [self-hosted, librescoot-maps]
+    timeout-minutes: 1440
+    container:
+      image: ghcr.io/valhalla/valhalla:3.6.3
+      options: --user root --cpus=4 --memory=24g --memory-swap=24g
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      graph_id: ${{ steps.version.outputs.graph_id }}
     steps:
       - uses: actions/checkout@v7
-      - name: Download tile artifacts
+      - name: Check shared runner headroom and install build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+          grep MemAvailable /proc/meminfo
+          test "$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')" -ge 167772160 || { echo 'Need 160 GiB free disk'; exit 1; }
+          test "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" -ge 33554432 || { echo 'Need 32 GiB available memory'; exit 1; }
+          apt-get update -qq
+          apt-get install -y --no-install-recommends osmium-tool zstd
+          mkdir "$RUNNER_TEMP/common" "$RUNNER_TEMP/common/input"
+      - name: Download Austrian extracts
+        if: needs.select_regions.outputs.needs_austria == 'true'
         uses: actions/download-artifact@v8
         with:
-          path: artifacts
+          name: austrian-city-pbfs
+          path: ${{ runner.temp }}/common/clips
+      - name: Download Swiss extract
+        if: needs.select_regions.outputs.needs_switzerland == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: swiss-canton-pbf
+          path: ${{ runner.temp }}/common/clips
+      - name: Stage selected sources
+        env:
+          REGIONS: ${{ needs.select_regions.outputs.regions }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          work = Path(os.environ['RUNNER_TEMP']) / 'common'
+          for region in json.loads(os.environ['REGIONS']):
+              target = work / 'input' / (region['name'] + '.osm.pbf')
+              if 'url' in region:
+                  subprocess.run(['bash', 'download-pbf.sh', region['url'], target], check=True)
+              else:
+                  (work / 'clips' / target.name).rename(target)
+          PY
+      - name: Identify this graph build
+        id: version
+        run: |
+          tag="tiles-$(date -u +%Y%m%dT%H%M%SZ)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "graph_id=$tag.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Build once and package regional extracts
+        run: bash tools/build-common-graph.sh "$RUNNER_TEMP/common" "${{ steps.version.outputs.graph_id }}"
+      - name: Check standalone and cross-border routing
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/common"
+          if [[ -f "$work/input/hamburg.osm.pbf" && -f "$work/input/schleswig-holstein.osm.pbf" ]]; then
+            COMMON_GRAPH_DIR="$work" python3 -m unittest discover -s tests -p test_split_graph.py -v
+          fi
+      - name: Upload common graph extracts
+        uses: actions/upload-artifact@v7
+        with:
+          name: valhalla_tiles_common
+          path: ${{ runner.temp }}/common/artifacts/
+          compression-level: 0
+          if-no-files-found: error
+      - name: Free runner disk space
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/common"
+
+  release:
+    needs: [select_regions, generate_tiles, generate_common]
+    # Full common extracts plus three delta bases can exceed hosted runner disk.
+    runs-on: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-24.04"]' || '["self-hosted","librescoot-maps"]') }}
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (needs.generate_tiles.result == 'success' || (inputs.publish_common && needs.generate_common.result == 'success'))
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: publisher
+      - name: Download regional artifacts
+        if: github.event_name == 'schedule'
+        uses: actions/download-artifact@v8
+        with:
+          path: publisher/artifacts
           pattern: valhalla_tiles_*
+      - name: Download common graph extracts
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/download-artifact@v8
+        with:
+          path: publisher/artifacts/valhalla_tiles_common
+          name: valhalla_tiles_common
 
       - name: List All Artifacts
         run: |
           echo "Listing all downloaded artifacts:"
-          find artifacts \( -name "*.tar" -o -name "*.tar.zst" \) -type f
+          find publisher/artifacts \( -name "*.tar" -o -name "*.tar.zst" \) -type f
 
       - name: Name the release
         id: publish
+        working-directory: publisher
+        env:
+          COMMON_TAG: ${{ needs.generate_common.outputs.tag }}
+          GRAPH_ID: ${{ needs.generate_common.outputs.graph_id }}
         run: |
           set -euo pipefail
-          tag="tiles-$(date -u +%Y%m%dT%H%M%SZ)"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            tag="${COMMON_TAG:?}"
+            python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tools.split_graph import verify_archive
+          for region in json.loads(Path('.github/regions.json').read_text()):
+              path = Path('artifacts/valhalla_tiles_common') / ('valhalla_tiles_' + region['name'] + '.tar')
+              verify_archive(path, os.environ['GRAPH_ID'].encode('ascii'))
+              if not path.with_suffix('.tar.zst').is_file():
+                  raise SystemExit(f'Missing compressed archive for {path}')
+          PY
+          else
+            tag="tiles-$(date -u +%Y%m%dT%H%M%SZ)"
+          fi
           count=$(find artifacts -name '*.tar' -type f | wc -l)
           if [ "$count" -ne "${{ needs.select_regions.outputs.count }}" ]; then
             echo "expected ${{ needs.select_regions.outputs.count }} routing archives, got $count" >&2
@@ -347,6 +467,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Build verified routing deltas
+        working-directory: publisher
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -367,9 +488,9 @@ jobs:
           name: "Valhalla Tiles - ${{ steps.publish.outputs.tag }}"
           prerelease: false
           files: |
-            artifacts/**/*.tar
-            artifacts/**/*.tar.zst
-            artifacts/**/*.hdelta
+            publisher/artifacts/**/*.tar
+            publisher/artifacts/**/*.tar.zst
+            publisher/artifacts/**/*.hdelta
           fail_on_unmatched_files: false
 
       # Enable after the downloads site serves the per-region index.
@@ -390,3 +511,7 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
           repository: librescoot/downloads.librescoot.org
           event-type: releases-changed
+
+      - name: Free publication workspace
+        if: always()
+        run: rm -rf publisher/artifacts

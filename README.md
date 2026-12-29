@@ -128,11 +128,11 @@ time-conditional restrictions (`*:conditional` access, timed turn restrictions)
 when a `date_time` is supplied at route time. Without it, `node.administrative.time_zone_name`
 is empty and those restrictions are ignored.
 
-The upstream `valhalla_build_timezones` downloads the full timezone-boundary
-database. We don't need it: every regional extract sits in exactly one IANA zone,
-so the build generates a one-polygon `tz_world` sqlite (a West-Europe box tagged
-with the region's zone) and points `mjolnir.timezone` at it. The region → zone map
-lives in the workflow:
+The common graph spans multiple IANA zones and uses the timezone boundaries
+from `valhalla_build_timezones` in the pinned image. The independent monthly
+builds use a one-polygon `tz_world` SQLite database (a West Europe box tagged
+with the region's zone) and point `mjolnir.timezone` at it. The mapping lives
+in the workflow:
 
 | Region | Zone |
 |--------|------|
@@ -143,6 +143,7 @@ lives in the workflow:
 | Île-de-France, Alsace | `Europe/Paris` |
 | Islas Baleares | `Europe/Madrid` |
 | Graz, Vienna | `Europe/Vienna` |
+| Zürich | `Europe/Zurich` |
 | Italy Nord-Ovest | `Europe/Rome` |
 
 All listed regions share the CET/CEST offset and EU DST rules, so restriction evaluation is
@@ -157,11 +158,60 @@ transitions (which is all restriction evaluation uses) are correct either way.
 
 ## Automated Builds
 
-GitHub Actions generates routing tiles for all 24 regions monthly on the 3rd ([workflow](.github/workflows/action.yml)). Regions run in parallel on the dedicated `librescoot-maps` self-hosted runners using the official Valhalla Docker image. Results are published as immutable timestamped GitHub releases. The Austrian city extracts are prepared once per run from the ~810 MB country PBF (about 1 GB peak disk), with a 3 GB free-space check; the source and extracts are deleted from the runner after upload. Each regional job removes its input PBF and output archives after uploading the artifact.
+GitHub Actions generates independent routing tiles for all regions monthly on the 3rd ([workflow](.github/workflows/action.yml)). Regions run in parallel on the dedicated `librescoot-maps` self-hosted runners using the official Valhalla Docker image. Results are published as immutable timestamped GitHub releases. The Austrian city extracts are prepared once per run from the ~810 MB country PBF (about 1 GB peak disk), with a 3 GB free-space check; the source and extracts are deleted from the runner after upload. Each regional job removes its input PBF and output archives after uploading the artifact.
 
 PBF downloads require `curl` and GNU `date`. They log errors and retry up to three times. If a Geofabrik `latest` URL fails, the downloader tries the previous UTC day's dated extract without falling back to older data. Downloads are staged in temporary files and renamed only after a successful, nonempty response.
 
-Manual trigger: Actions → "Automatic Tile Generation and Release - Germany + Benelux + France + Italy + Spain + Austria" → Run workflow. Enter `all` or comma-separated region IDs such as `alsace,islas-baleares,graz,vienna`. A successful build on `main` publishes a timestamped release with only the selected regions; builds on other branches leave workflow artifacts. Monthly runs build the full list in `.github/regions.json`.
+### Common graph qualification
+
+Manual runs build one graph for the selection. In Actions, run the tile workflow
+with `regions=hamburg,schleswig-holstein` for a border check or `regions=all`
+for the complete list in `.github/regions.json`. Leave `publish_common` off to
+produce only the `valhalla_tiles_common` workflow artifact. The scheduled job
+still builds independent archives. Do not combine those archives, even if they
+have the same release tag or tile paths.
+
+`tools/build-common-graph.sh` records the quarter-degree cells containing nodes
+of highway, ferry and shuttle train ways from each source PBF. It merges the
+sources with `osmium merge`, which deduplicates overlapping OSM objects. The
+build rejects conflicting object versions. It builds admins, the road graph,
+shortcuts and speeds once. `tools/split_graph.py` selects the local tiles and
+their one-degree and four-degree parents. Search-only tiles along long edges
+follow the referenced graph tiles. Packages overlap at tile granularity, so a
+single archive can cover roads across the border. Gaps between source extracts
+are not filled.
+
+Each package is a stock Valhalla 3.6.3 extract with `index.bin` first, `.gph`
+members and one additional regular member, `librescoot-graph-id`. Its ASCII
+value is `tiles-<UTC timestamp>.<run ID>.<attempt>` (1 to 128 characters from
+`[A-Za-z0-9._-]`, optionally followed by a line feed). Only combine archives
+with matching identifiers. Keep just one copy of each identical shared tile;
+reject differing bytes at the same path. Never join tar files or reuse a
+regional `index.bin` for a union: its offsets are local to that archive.
+
+Common jobs run one at a time with four CPUs, a 24 GiB memory limit and no
+swap. They require 32 GiB available host RAM and 160 GiB free disk before
+staging data. The log shows input, merged PBF, finished graph and artifact
+sizes and peak container memory. These are resource limits, not a measured
+full-build requirement. Check available disk during the full rehearsal because
+Mjolnir removes its temporary files before packaging.
+
+When both Hamburg and Schleswig-Holstein are selected, CI runs the stock
+router against each tar without a loose tile fallback, checks a missing
+neighbor, compares shared tile bytes and routes from southern Hamburg to Kiel
+using just the extracted union. To repeat inside the build container:
+
+```bash
+COMMON_GRAPH_DIR=/path/to/build python3 -m unittest discover -s tests -p test_split_graph.py -v
+```
+
+Qualify an artifact-only full run before enabling publication. Only an explicit
+`publish_common=true` run with `regions=all` on `main` can publish a common
+release. It builds a new graph, rechecks every archive's ID and index and keeps
+the existing full, Zstandard and delta asset names. Partial selections are
+never published. Switch the monthly job to the qualified pipeline before
+adopting common releases for recurring updates; the independent monthly
+archives have no common ID.
 
 ## Technical Details
 
@@ -169,7 +219,7 @@ Manual trigger: Actions → "Automatic Tile Generation and Release - Germany + B
 - **Routing profiles**: motor vehicle only (bicycle and pedestrian disabled)
 - **Speed data**: [OpenStreetMapSpeeds](https://github.com/OpenStreetMapSpeeds/schema) community defaults applied via `valhalla_assign_speeds`
 - **Admin boundaries**: built from `admin-overlays/west-europe.osm.pbf` (L2 country) + regional PBF (L4/L6/L8 sub-national)
-- **Timezones**: per-node, from a one-polygon `tz_world` overlay tagged with the region's IANA zone (see Timezones above)
+- **Timezones**: per-node, from `tz_world` (see Timezones above)
 - **Source**: [Geofabrik](https://download.geofabrik.de/europe/) regional extracts of [OpenStreetMap](https://www.openstreetmap.org)
 - **Surfaces**: `lua/librescoot-surface.lua` (see below)
 - **Generator**: [Valhalla](https://github.com/valhalla/valhalla) 3.6.3
